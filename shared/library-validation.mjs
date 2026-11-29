@@ -1,5 +1,5 @@
-import {readingPreferences} from '../shared/reading-preferences.mjs';
-import {normalizeReadingPosition} from '../shared/reading-position.mjs';
+import {readingPreferences} from './reading-preferences.mjs';
+import {normalizeReadingPosition} from './reading-position.mjs';
 const audioTypes=new Set(['audio/webm','video/webm','audio/ogg','audio/mp4','audio/wav','audio/mpeg','audio/x-wav']);
 const id=value=>typeof value==='string'&&/^[a-f0-9-]{36}$/.test(value);
 const strings=value=>Array.isArray(value)&&value.every(t=>typeof t==='string');

@@ -1,7 +1,8 @@
 import * as pdfjs from 'pdfjs-dist';
 import { database } from './database.mjs';
-import { cleanSettings, publicConnection, resolveConnection, rememberKeys, forgetKeys, providerRequest } from './connection.mjs';
-import { chatLibrary } from './retrieval.mjs';
+import {activeAccount,currentSession,hostedRequest} from '../hosted.mjs';
+import {libraryChanged,libraryLock,startSync} from './sync.mjs';
+import { chatLibrary } from '../../shared/retrieval.mjs';
 import { createBackup, readBackup } from './backups.mjs';
 import { isHighlighted } from '../../shared/annotations.mjs';
 
@@ -53,7 +54,12 @@ async function editableNote(input,doc,base={}) {
 }
 
 export async function localApi(path,{method='GET',body}={}) {
-  try { return await route(path,method,body); }
+  try {
+    const mutate=!['GET','HEAD'].includes(method)&&!path.startsWith('/chat');
+    const value=mutate?await libraryLock(()=>route(path,method,body)):await route(path,method,body);
+    if(mutate)libraryChanged();
+    return value;
+  }
   catch(error){if(error.name==='QuotaExceededError')throw new Error('This browser has run out of storage. Save a backup, free disk space, and retry. The last transaction was not saved.');throw error;}
 }
 
@@ -61,27 +67,10 @@ async function route(path,method,body={}) {
   const db=database(),url=new URL(path,'https://quiet-margin.invalid'),parts=url.pathname.split('/').filter(Boolean),[resource,id,action]=parts;
   if(resource==='bootstrap'){
     const snapshot=await db.snapshot();
-    return {token:'',documents:snapshot.documents,annotations:snapshot.annotations,workspace:snapshot.state.find(s=>s.key==='workspace')?.value||{tabs:[],positions:{},theme:'dark'},config:publicConnection(await setting('config'))};
+    setTimeout(startSync,50);
+    return {token:'',documents:snapshot.documents,annotations:snapshot.annotations,workspace:snapshot.state.find(s=>s.key==='workspace')?.value||{tabs:[],positions:{},theme:'dark'},config:currentSession()};
   }
   if(resource==='workspace'&&method==='PUT'){await db.put('state',{key:'workspace',value:body});return {savedAt:now()};}
-  if(resource==='config'&&method==='PUT'){
-    if(body.forgetKeys){forgetKeys();return publicConnection(await setting('config'));}
-    const next=resolveConnection(await setting('config'),body);
-    await db.put('state',{key:'config',value:cleanSettings(next)});rememberKeys(next);return publicConnection(next);
-  }
-  if(resource==='provider'){
-    const c=resolveConnection(await setting('config'),body);
-    if(!c.apiKey)throw new Error('Enter your provider key for this tab session.');
-    if(id==='models'){
-      const r=await providerRequest(c.endpoint,c.apiKey,'/models',undefined,'GET');
-      if(!Array.isArray(r.data))throw new Error('This provider does not return a standard model list. Enter the model name manually.');
-      return {models:[...new Set(r.data.map(m=>m?.id).filter(v=>typeof v==='string'&&v.length<=250))].sort()};
-    }
-    if(!c.chatModel)throw new Error('Enter a model name to test.');
-    const r=await providerRequest(c.endpoint,c.apiKey,'/chat/completions',{model:c.chatModel,messages:[{role:'user',content:'Connection test only. Reply OK.'}]});
-    if(typeof r.choices?.[0]?.message?.content!=='string')throw new Error('The provider returned no chat text.');
-    return {ok:true,message:'The model responded. No documents or notes were sent.'};
-  }
   if(resource==='documents'){
     if(!id&&method==='POST')return importPDF(body.get('pdf'));
     const doc=await stored('documents',id);
@@ -126,12 +115,9 @@ async function route(path,method,body={}) {
       await db.transaction(['annotations','files'],'readwrite',tx=>{tx.objectStore('annotations').put(note);if(old)tx.objectStore('files').delete(old);if(file)tx.objectStore('files').put(file);});return note;
     }
     if(action==='transcribe'){
-      const c=resolveConnection(await setting('config'));
-      if(!c.transcriptionModel||!(c.transcriptionKey||c.apiKey)||!note.audioFile)throw new Error('Configure a transcription model/key and save a recording first.');
-      const endpoint=c.transcriptionEndpoint||c.endpoint;
-      if(!confirm('Send this recording to '+new URL(endpoint).host+' for transcription? Your saved original stays on this device.'))throw new Error('Transcription canceled. The recording is saved locally.');
-      const form=new FormData();form.append('model',c.transcriptionModel);form.append('file',(await stored('files',note.audioFile)).blob,note.audioFile);form.append('response_format','json');
-      const r=await providerRequest(endpoint,c.transcriptionKey||c.apiKey,'/audio/transcriptions',form);
+      if(!note.audioFile)throw new Error('Save a recording first.');
+      if(!confirm('Send this recording to Quiet Margin’s transcription service? The original recording is kept in your library.'))throw new Error('Transcription canceled. Your recording is saved.');
+      const r=await hostedRequest('/transcribe',{method:'POST',body:(await stored('files',note.audioFile)).blob});
       if(typeof r.text!=='string')throw new Error('The provider returned no transcript.');
       if(note.transcript&&note.transcript!==r.text)note.transcriptHistory=[...(note.transcriptHistory||[]),{text:note.transcript,savedAt:now(),reason:'Previous transcript before provider transcription'}];
       if(!note.originalTranscript)note.originalTranscript=r.text;note.transcript=r.text;note.transcribedAt=now();note.updatedAt=now();await db.put('annotations',note);return note;
@@ -139,7 +125,12 @@ async function route(path,method,body={}) {
     if(method==='PATCH'){const updated=await editableNote({...note,...body},await stored('documents',note.docId),note);await db.put('annotations',updated);return updated;}
     if(method==='DELETE'){await db.transaction(['annotations','files'],'readwrite',tx=>{tx.objectStore('annotations').delete(id);if(note.audioFile)tx.objectStore('files').delete(note.audioFile);});return {ok:true};}
   }
-  if(resource==='chat')return chatLibrary(await db.snapshot(),body,resolveConnection(await setting('config')));
+  if(resource==='chat'){
+    const snapshot=await db.snapshot();
+    if(!currentSession().aiEnabled||activeAccount()==='guest')return chatLibrary(snapshot,body,{});
+    const scoped=id=>!body.docIds?.length||body.docIds.includes(id);
+    return hostedRequest('/chat',{method:'POST',body:{input:body,snapshot:{documents:snapshot.documents.filter(d=>scoped(d.id)),annotations:snapshot.annotations.filter(n=>scoped(n.docId)),pages:body.includeFullText?snapshot.pages.filter(p=>scoped(p.doc_id)):[]}}});
+  }
   if(resource==='backup')return createBackup(await db.snapshot(true));
   if(resource==='recovery-backup'){
     const recovery=await setting('recovery');if(!recovery)throw new Error('No previous-library recovery copy is available.');return createBackup(recovery);

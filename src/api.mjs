@@ -1,29 +1,9 @@
-export const browserStorage = import.meta.env.VITE_STORAGE === 'browser';
-let csrf = '';
+import {initializeAccount} from './hosted.mjs';
+export const browserStorage = true;
 const local = () => import('./browser/api.mjs');
-
-// Route the public build to this browser's disk storage.
-export async function api(path, options = {}) {
-  if (browserStorage) return (await local()).localApi(path, options);
-  const form = options.body instanceof FormData;
-  const response = await fetch('/api' + path, {
-    ...options, headers:{...(options.body&&!form?{'Content-Type':'application/json'}:{}),'X-Library-Token':csrf,...options.headers},
-    body:options.body&&!form?JSON.stringify(options.body):options.body,
-  });
-  const data = await response.json();
-  if (path === '/bootstrap' && response.ok) csrf = data.token;
-  if (response.status === 403 && data.error === 'Refresh the app before saving.' && !options.tokenRetried) {
-    await api('/bootstrap');
-    return api(path,{...options,tokenRetried:true});
-  }
-  if (!response.ok) throw Object.assign(new Error(data.error||'Request failed'),{code:data.code,action:data.action,providerStatus:data.providerStatus,retryAfter:data.retryAfter});
-  return data;
-}
-
-export function persistWorkspace(workspace) {
-  if (browserStorage) return api('/workspace',{method:'PUT',body:workspace});
-  return fetch('/api/workspace',{method:'PUT',headers:{'Content-Type':'application/json','X-Library-Token':csrf},body:JSON.stringify(workspace),keepalive:true});
-}
+const initialized = initializeAccount();
+export async function api(path, options = {}) { await initialized; return (await local()).localApi(path,options); }
+export function persistWorkspace(workspace) { return api('/workspace',{method:'PUT',body:workspace}); }
 
 export async function documentSource(id) {
   if (!browserStorage) return {url:'/api/documents/'+id+'/file'};

@@ -1,126 +1,133 @@
-import 'dotenv/config';
-import express from 'express';
-import multer from 'multer';
+import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import AdmZip from 'adm-zip';
-import { Cite, plugins } from '@citation-js/core';
-import '@citation-js/plugin-csl';
-import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { db, dataDir, uid, now, rows, getDoc, getNote, saveDoc, saveNote, state, setState, filePath, config, publicConfig, updateConfig } from './store.mjs';
-import { retrieve, chat, transcribe } from './retrieval.mjs';
-import { validateLibraryManifest } from './backup-validation.mjs';
-import {listModels,testConnection} from './provider.mjs';
-import {isHighlighted} from '../shared/annotations.mjs';
+import {fileURLToPath} from 'node:url';
+import {createAuth,randomToken} from './auth.mjs';
+import {createDrive,fileNamePattern} from './drive.mjs';
+import {request as providerRequest} from './provider.mjs';
+import {normalizeEndpoint} from './provider-config.mjs';
+import {chatLibrary} from '../shared/retrieval.mjs';
 
-const root=path.resolve('.'), app=express(), port=Number(process.env.PORT||4317), token=crypto.randomBytes(32).toString('hex');
-const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:100*1024*1024,files:1,fieldSize:2*1024*1024}});
-const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
-app.disable('x-powered-by');
-app.use((req,res,next)=>{
-  if(!['localhost','127.0.0.1','[::1]'].includes(req.hostname)) return res.status(403).json({error:'Local access only'});
-  res.set({'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cross-Origin-Resource-Policy':'same-origin','Cache-Control':'no-store'});
-  if(req.headers.origin && ![`http://localhost:${port}`,`http://127.0.0.1:${port}`].includes(req.headers.origin)) return res.status(403).json({error:'Origin not allowed'});
-  if(req.path.startsWith('/api') && !['GET','HEAD'].includes(req.method) && req.headers['x-library-token']!==token) return res.status(403).json({error:'Refresh the app before saving.'});
-  next();
-});
-app.use(express.json({limit:'2mb'}));
-const requireDoc=id=>{const d=getDoc(id);if(!d)throw Object.assign(new Error('Document not found'),{status:404});return d;};
-const requireNote=id=>{const n=getNote(id);if(!n)throw Object.assign(new Error('Annotation not found'),{status:404});return n;};
-const str=(s,max=5000)=>typeof s==='string'?s.slice(0,max):'';
-const tags=t=>Array.isArray(t)?t.filter(x=>typeof x==='string').map(t=>t.trim().slice(0,80)).filter(Boolean).slice(0,30):[];
-const docFields=['title','author','publication','year','doi','url','publisher','volume','issue','pages','accessed','citationType','collection'];
-app.get('/api/bootstrap',(req,res)=>res.json({token,documents:rows('documents'),annotations:rows('annotations'),workspace:state('workspace')||{tabs:[],activeId:null,positions:{},theme:'dark'},config:publicConfig()}));
-app.put('/api/workspace',(req,res)=>{const w=req.body;if(!Array.isArray(w.tabs)||typeof w.positions!=='object')return res.status(400).json({error:'Invalid workspace'});setState('workspace',w);res.json({savedAt:now()});});
-app.post('/api/documents',upload.single('pdf'),wrap(async(req,res)=>{
-  if(!req.file || req.file.buffer.subarray(0,5).toString()!=='%PDF-')return res.status(400).json({error:'Choose a valid PDF file (up to 100 MB).'});
-  let pdf,loadingTask;try{loadingTask=getDocument({data:new Uint8Array(req.file.buffer),useSystemFonts:true,isEvalSupported:false});pdf=await loadingTask.promise;}catch{await loadingTask?.destroy();return res.status(400).json({error:'This PDF cannot be opened. It may be encrypted or damaged. Save an unlocked copy and try again.'});}
-  if(pdf.numPages>3000){await loadingTask.destroy();return res.status(400).json({error:'This PDF exceeds the 3,000-page limit.'});}
-  const id=uid(), createdAt=now(), labels=await pdf.getPageLabels().catch(()=>null), meta=await pdf.getMetadata().catch(()=>({info:{}}));
-  const doc={id,file:id+'.pdf',title:meta.info.Title?.trim()||req.file.originalname.replace(/\.pdf$/i,''),author:meta.info.Author||'',publication:'',year:'',doi:'',url:'',publisher:'',volume:'',issue:'',pages:'',citationType:'article-journal',tags:[],collection:'Inbox',reviewed:false,pageCount:pdf.numPages,hasPageLabels:!!labels,createdAt,updatedAt:createdAt,originalName:req.file.originalname,scannedPages:[]};
-  const pages=[];
-  try{for(let n=1;n<=pdf.numPages;n++){const p=await pdf.getPage(n);const tc=await p.getTextContent();const text=tc.items.map(i=>i.str+(i.hasEOL?'\n':' ')).join('');pages.push({number:n,label:labels?.[n-1]||'',text});if(!text.trim())doc.scannedPages.push(n);p.cleanup();}}finally{await loadingTask.destroy();}
-  fs.writeFileSync(filePath(doc.file),req.file.buffer);
-  db.exec('BEGIN');try{saveDoc(doc);for(const p of pages)db.prepare('INSERT INTO pages VALUES(?,?,?,?)').run(id,p.number,p.label,p.text);db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');fs.unlinkSync(filePath(doc.file));throw e;}
-  res.status(201).json(doc);
-}));
-app.get('/api/documents/:id/file',(req,res)=>{const d=requireDoc(req.params.id);res.type('pdf').sendFile(filePath(d.file));});
-app.get('/api/documents/:id/pages',(req,res)=>{requireDoc(req.params.id);res.json(db.prepare('SELECT number,label,text FROM pages WHERE doc_id=? ORDER BY number').all(req.params.id));});
-app.patch('/api/documents/:id',(req,res)=>{const d=requireDoc(req.params.id);for(const k of docFields)if(k in req.body)d[k]=str(req.body[k]);if('tags'in req.body)d.tags=tags(req.body.tags);if('reviewed'in req.body)d.reviewed=!!req.body.reviewed;d.updatedAt=now();saveDoc(d);res.json(d);});
-app.delete('/api/documents/:id',(req,res)=>{const d=requireDoc(req.params.id),notes=rows('annotations').filter(n=>n.docId===d.id);db.prepare('DELETE FROM documents WHERE id=?').run(d.id);for(const f of [d.file,...notes.map(n=>n.audioFile).filter(Boolean)])if(fs.existsSync(filePath(f)))fs.unlinkSync(filePath(f));res.json({ok:true});});
-function editableNote(input,doc,base={}){
-  const page=input.page===null||input.page===undefined?null:Number(input.page);
-  if(page!==null&&(!Number.isInteger(page)||page<1||page>doc.pageCount))throw new Error('Invalid PDF page');
-  const rects=Array.isArray(input.rects)?input.rects.slice(0,500).map(r=>({x:Number(r.x),y:Number(r.y),w:Number(r.w),h:Number(r.h)})).filter(r=>Object.values(r).every(Number.isFinite)&&r.x>=0&&r.y>=0&&r.x<=1&&r.y<=1&&r.w>0&&r.h>0&&r.w<=1&&r.h<=1):[];
-  const transcript=str(input.transcript,100000),transcriptHistory=[...(base.transcriptHistory||[])];
-  if(base.transcript&&base.transcript!==transcript)transcriptHistory.push({text:base.transcript,savedAt:now(),reason:'Previous transcript before a manual edit'});
-  return {...base,highlight:typeof input.highlight==='boolean'?input.highlight:('quote' in base?isHighlighted(base):input.highlightOnly===true),quote:str(input.quote,100000),comment:str(input.comment,100000),transcript,transcriptHistory,page,pageLabel:page?db.prepare('SELECT label FROM pages WHERE doc_id=? AND number=?').get(doc.id,page).label:null,rects,anchor:{prefix:str(input.anchor?.prefix,500),suffix:str(input.anchor?.suffix,500),start:Number(input.anchor?.start)||0,end:Number(input.anchor?.end)||0},tags:tags(input.tags),color:['amber','sage','rose','blue'].includes(input.color)?input.color:'amber',updatedAt:now()};
+try{process.loadEnvFile();}catch(e){if(e.code!=='ENOENT')throw e;}
+const root=fileURLToPath(new URL('../',import.meta.url));
+export function configuration(env=process.env) {
+  const port=Number(env.PORT||4317),origin=env.APP_ORIGIN||`http://localhost:${port}`,url=new URL(origin);
+  if(url.origin!==origin||!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('APP_ORIGIN must be an origin such as https://quietmargin.example.com, without a trailing slash.');
+  if(env.NODE_ENV==='production'&&url.protocol!=='https:')throw new Error('Production requires an HTTPS APP_ORIGIN.');
+  const directory=path.resolve(env.DATA_DIR||path.join(root,'data'));fs.mkdirSync(directory,{recursive:true,mode:0o700});
+  let secret=env.SESSION_SECRET;
+  if(!secret){if(env.NODE_ENV==='production')throw new Error('Set SESSION_SECRET to a permanent random secret of at least 32 characters.');const f=path.join(directory,'development-secret');if(!fs.existsSync(f))fs.writeFileSync(f,randomToken(),{mode:0o600});secret=fs.readFileSync(f,'utf8');}
+  if(secret.length<32)throw new Error('SESSION_SECRET must contain at least 32 characters.');
+  const connection={endpoint:env.AI_BASE_URL?normalizeEndpoint(env.AI_BASE_URL):'',apiKey:env.AI_API_KEY||'',chatModel:env.AI_CHAT_MODEL||'',embeddingModel:env.AI_EMBEDDING_MODEL||''};
+  const transcription={endpoint:env.TRANSCRIPTION_BASE_URL?normalizeEndpoint(env.TRANSCRIPTION_BASE_URL):connection.endpoint,apiKey:env.TRANSCRIPTION_API_KEY||connection.apiKey,model:env.TRANSCRIPTION_MODEL||''};
+  const positive=(value,fallback,max)=>Math.min(max,Math.max(1,Number.parseInt(value,10)||fallback));
+  return {port,host:env.HOST||'127.0.0.1',origin,directory,secret,clientId:env.GOOGLE_CLIENT_ID||'',clientSecret:env.GOOGLE_CLIENT_SECRET||'',connection,transcription,
+    aiHourlyLimit:positive(env.AI_REQUESTS_PER_USER_HOUR,20,1000),aiItems:positive(env.AI_MAX_EVIDENCE_ITEMS,80,400),aiChars:positive(env.AI_MAX_SOURCE_CHARACTERS,200000,1000000),
+    aiConcurrency:positive(env.AI_GLOBAL_CONCURRENCY,2,20),allowedEmails:(env.ALLOWED_EMAILS||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean)};
 }
-app.post('/api/annotations',(req,res)=>{const doc=requireDoc(req.body.docId);const note=editableNote(req.body,doc,{id:uid(),docId:doc.id,createdAt:now(),originalTranscript:''});saveNote(note);res.status(201).json(note);});
-app.patch('/api/annotations/:id',(req,res)=>{const n=requireNote(req.params.id);const updated=editableNote({...n,...req.body},requireDoc(n.docId),n);saveNote(updated);res.json(updated);});
-app.delete('/api/annotations/:id',(req,res)=>{const n=requireNote(req.params.id);db.prepare('DELETE FROM annotations WHERE id=?').run(n.id);if(n.audioFile&&fs.existsSync(filePath(n.audioFile)))fs.unlinkSync(filePath(n.audioFile));res.json({ok:true});});
-app.post('/api/annotations/:id/audio',upload.single('audio'),(req,res)=>{
-  const n=requireNote(req.params.id),file=req.file;
-  const types={'audio/webm':'webm','video/webm':'webm','audio/ogg':'ogg','audio/mp4':'mp4','audio/wav':'wav','audio/mpeg':'mp3','audio/x-wav':'wav'};
-  const mime=file?.mimetype?.split(';')[0];if(!file||!types[mime]||file.size>25*1024*1024)return res.status(400).json({error:'Use a supported audio recording up to 25 MB.'});
-  const old=n.audioFile;n.audioFile=uid()+'.'+types[mime];n.audioMime=mime;n.updatedAt=now();fs.writeFileSync(filePath(n.audioFile),file.buffer);saveNote(n);if(old&&fs.existsSync(filePath(old)))fs.unlinkSync(filePath(old));res.json(n);
-});
-app.get('/api/annotations/:id/audio',(req,res)=>{const n=requireNote(req.params.id);if(!n.audioFile)return res.status(404).json({error:'No recording'});res.type(n.audioMime).sendFile(filePath(n.audioFile));});
-app.delete('/api/annotations/:id/audio',(req,res)=>{const n=requireNote(req.params.id);if(n.audioFile&&fs.existsSync(filePath(n.audioFile)))fs.unlinkSync(filePath(n.audioFile));delete n.audioFile;delete n.audioMime;n.updatedAt=now();saveNote(n);res.json(n);});
-app.post('/api/annotations/:id/transcribe',wrap(async(req,res)=>res.json(await transcribe(requireNote(req.params.id)))));
-app.get('/api/search',wrap(async(req,res)=>{const q=str(req.query.q,1000);res.json(await retrieve(q,req.query.docId?[req.query.docId]:[],false,false));}));
-app.post('/api/chat',wrap(async(req,res)=>{const q=str(req.body.query,2000).trim();if(!q)return res.status(400).json({error:'Enter a question'});res.json(await chat(q,Array.isArray(req.body.docIds)?req.body.docIds:[],req.body.includeFullText===true));}));
-app.put('/api/config',(req,res)=>res.json(updateConfig(req.body)));
-app.post('/api/provider/models',wrap(async(req,res)=>res.json(await listModels(req.body))));
-app.post('/api/provider/test',wrap(async(req,res)=>res.json(await testConnection(req.body))));
+export function httpError(status,message){return Object.assign(new Error(message),{status});}
+export async function readBody(req,limit) {
+  if(Number(req.headers['content-length']||0)>limit)throw httpError(413,'This request is too large.');
+  const chunks=[];let total=0;
+  for await(const chunk of req){total+=chunk.length;if(total>limit)throw httpError(413,'This request is too large.');chunks.push(chunk);}
+  return Buffer.concat(chunks);
+}
+export function checkMutation(req,session,origin) {
+  if(req.headers.origin!==origin||!session||req.headers['x-csrf-token']!==session.csrf)throw httpError(403,'Refresh the app before trying again.');
+}
+const json=(res,value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(value));};
+const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.ico':'image/x-icon','.woff2':'font/woff2','.wasm':'application/wasm','.txt':'text/plain','.bcmap':'application/octet-stream','.ttf':'font/ttf','.pfb':'application/octet-stream'};
 
-plugins.config.get('@csl').styles.add('mla',fs.readFileSync(path.join(root,'assets/modern-language-association.csl'),'utf8'));
-function citation(d,page){
-  const missing=['author','title','year'].filter(k=>!d[k]);if(['article-journal','paper-conference','chapter'].includes(d.citationType)&&!d.publication)missing.push('publication');if(['book','chapter','report'].includes(d.citationType)&&!d.publisher)missing.push('publisher');if(d.citationType==='webpage'&&!d.url)missing.push('url');
-  const author=(d.author||'').split(';').map(s=>s.trim()).filter(Boolean).map(s=>s.includes(',')?{family:s.split(',')[0].trim(),given:s.split(',').slice(1).join(',').trim()}:{literal:s});
-  const data={id:d.id,type:d.citationType||'article-journal',title:d.title,author,'container-title':d.publication,publisher:d.publisher,volume:d.volume,issue:d.issue,page:d.pages,DOI:d.doi,URL:d.url};
-  if(/^\d{4}$/.test(d.year))data.issued={'date-parts':[[Number(d.year)]]};
-  if(/^\d{4}-\d{2}-\d{2}$/.test(d.accessed||''))data.accessed={'date-parts':[d.accessed.split('-').map(Number)]};
-  const cite=new Cite(data);const options={format:'text',template:'mla',lang:'en-US'};
-  const inText=cite.format('citation',{...options,entry:[{id:d.id,...(page?{locator:String(page),label:'page'}:{})}]});
-  return {worksCited:cite.format('bibliography',options).trim(),inText,missing,reviewed:d.reviewed};
+export function createApp(config,{auth=createAuth(config),drive=createDrive(auth)}={}) {
+  const activeAI=new Set();let aiInFlight=0;
+  const aiEnabled=!!(config.connection.endpoint&&config.connection.apiKey&&config.connection.chatModel);
+  const transcriptionEnabled=!!(config.transcription.endpoint&&config.transcription.apiKey&&config.transcription.model);
+  const publicConfig={aiEnabled,transcriptionEnabled};
+  async function handle(req,res) {
+    res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');
+    res.setHeader('Cross-Origin-Resource-Policy','same-origin');res.setHeader('Cache-Control','no-store');
+    res.setHeader('Permissions-Policy','microphone=(self), camera=(), geolocation=()');
+    res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+    const url=new URL(req.url,config.origin),route=url.pathname;
+    if(req.headers.host!==new URL(config.origin).host)throw httpError(403,'Unexpected host. Open the configured app address.');
+    if(route==='/auth/google/callback'){
+      try{await auth.callback(req,res,url);res.writeHead(303,{Location:'/'});res.end();}
+      catch(e){res.writeHead(303,{Location:'/?auth_error='+encodeURIComponent(e.status===400?e.message:'Google sign-in failed. Check the Google setup and try again.')});res.end();}
+      return;
+    }
+    if(route==='/api/session') {
+      if(req.method!=='GET')throw httpError(405,'Method not allowed.');
+      const s=auth.session(req,res),a=s.user?auth.account(s.user):null;
+      return json(res,{user:a?{id:a.id,...a.profile}:null,csrf:s.csrf,googleEnabled:!!(config.clientId&&config.clientSecret),...publicConfig});
+    }
+    if(route.startsWith('/api/')) {
+      const s=auth.session(req,res,false);
+      if(!['GET','HEAD'].includes(req.method))checkMutation(req,s,config.origin);
+      if(route==='/api/auth/google'&&req.method==='POST')return json(res,{url:await auth.start(s)});
+      if(route==='/api/auth/logout'&&req.method==='POST'){auth.logout(s,res);return json(res,{ok:true});}
+      if(!s?.user)throw httpError(401,'Sign in with Google to use Drive sync and AI.');
+      if(req.headers['x-account-id']!==s.user)throw httpError(409,'The signed-in account changed. Reload before continuing.');
+      const a=auth.account(s.user);if(!a)throw httpError(401,'Reconnect your Google account.');
+      if(config.allowedEmails.length&&!config.allowedEmails.includes(a.profile.email.toLowerCase()))throw httpError(403,'This account is not on the app owner’s access list.');
+      const bodyJSON=async(limit=42*1024*1024)=>{try{return JSON.parse((await readBody(req,limit)).toString());}catch(e){if(e.status)throw e;throw httpError(400,'Invalid JSON request.');}};
+      if(route==='/api/drive/library'&&req.method==='GET')return json(res,await drive.read(s.user));
+      if(route==='/api/drive/library'&&req.method==='POST'){const b=await bodyJSON();return json(res,await drive.commit(s.user,b.base,b.local));}
+      if(route.startsWith('/api/drive/files/')) {
+        const name=decodeURIComponent(route.slice('/api/drive/files/'.length));if(!fileNamePattern.test(name))throw httpError(400,'Invalid file name.');
+        if(req.method==='PUT'){
+          const pdf=name.endsWith('.pdf'),bytes=await readBody(req,(pdf?100:25)*1024*1024);
+          if(!bytes.length||(pdf&&bytes.subarray(0,5).toString()!=='%PDF-'))throw httpError(400,'Invalid file.');
+          return json(res,await drive.putFile(s.user,name,bytes,pdf?'application/pdf':'application/octet-stream'));
+        }
+        if(req.method==='GET'){
+          const response=await drive.getFile(s.user,name);res.writeHead(200,{'Content-Type':response.headers.get('content-type')||'application/octet-stream'});
+          for await(const chunk of response.body){if(res.destroyed)break;if(!res.write(chunk))await new Promise(resolve=>res.once('drain',resolve));}res.end();return;
+        }
+      }
+      if((route==='/api/chat'||route==='/api/transcribe')&&req.method==='POST') {
+        if(activeAI.has(s.user)||aiInFlight>=config.aiConcurrency)throw httpError(429,'AI is busy. Please try again shortly.');
+        if(route==='/api/chat'&&!aiEnabled||route==='/api/transcribe'&&!transcriptionEnabled)throw httpError(503,'This AI feature has not been configured by the app owner yet.');
+        auth.consume(s.user,config.aiHourlyLimit);activeAI.add(s.user);aiInFlight++;
+        try{
+          if(route==='/api/chat'){
+            const b=await bodyJSON(4*1024*1024),snapshot=b.snapshot,input=b.input;
+            if(!snapshot||!Array.isArray(snapshot.documents)||!Array.isArray(snapshot.annotations)||!Array.isArray(snapshot.pages)||input?.providerConsent!==true)throw httpError(400,'Allow AI to process selected library material first.');
+            if(typeof input.query!=='string'||input.query.length>2000||!input.query.trim())throw httpError(400,'Enter a question up to 2,000 characters.');
+            if(snapshot.annotations.length+snapshot.pages.reduce((n,p)=>n+Math.ceil(String(p.text||'').length/1400),0)>config.aiItems||JSON.stringify(snapshot).length>config.aiChars)throw httpError(413,'Select fewer documents or turn off full-text search. This search exceeds the service’s AI limit.');
+            return json(res,await chatLibrary(snapshot,input,config.connection,providerRequest));
+          }
+          const type=String(req.headers['content-type']||'').split(';')[0];
+          if(!['audio/webm','video/webm','audio/ogg','audio/mp4','audio/wav','audio/mpeg','audio/x-wav'].includes(type))throw httpError(400,'Unsupported recording format.');
+          const bytes=await readBody(req,25*1024*1024);if(!bytes.length)throw httpError(400,'The recording is empty.');
+          const t=config.transcription,form=new FormData();form.append('file',new Blob([bytes],{type}),'thought.'+({'audio/mp4':'mp4','audio/ogg':'ogg','audio/wav':'wav','audio/x-wav':'wav','audio/mpeg':'mp3'}[type]||'webm'));form.append('model',t.model);form.append('response_format','json');
+          const result=await providerRequest(t.endpoint,t.apiKey,'/audio/transcriptions',form);
+          if(typeof result.text!=='string'||result.text.length>100000)throw httpError(502,'The transcription service returned an invalid result.');
+          return json(res,{text:result.text});
+        }finally{activeAI.delete(s.user);aiInFlight--;}
+      }
+      throw httpError(404,'This API route does not exist.');
+    }
+    if(!['GET','HEAD'].includes(req.method))throw httpError(405,'Method not allowed.');
+    let pathname;try{pathname=decodeURIComponent(route);}catch{throw httpError(400,'Invalid path.');}
+    const dist=path.join(root,'dist'),filename=path.resolve(dist,'.'+pathname+(pathname.endsWith('/')?'index.html':''));
+    if(!filename.startsWith(dist+path.sep))throw httpError(403,'Invalid path.');
+    if(!fs.existsSync(filename)||!fs.statSync(filename).isFile()){
+      if(pathname==='/')return json(res,{error:'Build the reader first: npm install, then npm run build.'},503);
+      throw httpError(404,'File not found.');
+    }
+    res.writeHead(200,{'Content-Type':mime[path.extname(filename)]||'application/octet-stream'});
+    if(req.method==='HEAD')res.end();else fs.createReadStream(filename).pipe(res);
+  }
+  const server=http.createServer((req,res)=>handle(req,res).catch(e=>{
+    if(res.headersSent){res.destroy();return;}
+    const status=e.status|| (e.code==='SQLITE_BUSY'?503:e.providerStatus?502:500);
+    const message=e.providerStatus?'The AI service is unavailable. Try later or contact the app owner.':e.status?e.message:'The request could not be completed. Your local library is safe.';
+    if(status>=500)console.error('Request failed:',e.name,e.status||e.code||'internal');
+    json(res,{error:message},status);
+  }));
+  server.requestTimeout=180000;server.headersTimeout=15000;
+  return {server,close:()=>new Promise(resolve=>server.close(()=>{auth.close();resolve();}))};
 }
-app.get('/api/documents/:id/citation',(req,res)=>{const doc=requireDoc(req.params.id),pdfPage=req.query.page?Number(req.query.page):null;if(pdfPage!==null&&(!Number.isInteger(pdfPage)||pdfPage<1||pdfPage>doc.pageCount))throw new Error('Invalid PDF page');const label=pdfPage?db.prepare('SELECT label FROM pages WHERE doc_id=? AND number=?').get(doc.id,pdfPage)?.label:null;res.json({...citation(doc,label),pdfPage,pageLabel:label||null});});
-app.get('/api/export',(req,res)=>{
-  const docs=rows('documents').filter(d=>!req.query.docId||d.id===req.query.docId),notes=rows('annotations');
-  let md='# Quiet Margin — reading notes\n\nExported '+now()+'\n\n';
-  for(const d of docs){const c=citation(d);md+=`## ${d.title}\n\n${c.worksCited}\n\nMetadata: ${d.reviewed?'reviewed':'not reviewed'}. ${c.missing.length?'Missing: '+c.missing.join(', '):''}\n\n`;for(const n of notes.filter(n=>n.docId===d.id)){md+=`### ${n.page?`PDF page ${n.page}${n.pageLabel?` · printed label ${n.pageLabel}`:" · printed label unavailable"}`:'Document note'}\n\nAnnotation ID: ${n.id}\nCreated: ${n.createdAt} · Updated: ${n.updatedAt}\n\n`;if(n.quote)md+='**Author quotation**\n\n> '+n.quote.replace(/\n/g,'\n> ')+'\n\n';md+='**My thought**\n\n'+(n.comment||'(No written comment)')+'\n\n';if(n.transcript)md+='**My audio transcript (current)**\n\n'+n.transcript+'\n\n';if(n.originalTranscript)md+='**Original provider transcript**\n\n'+n.originalTranscript+'\n\n';if(n.transcriptHistory?.length){md+='**Previous transcript versions**\n\n';for(const v of n.transcriptHistory)md+=v.savedAt+' — '+v.reason+'\n\n'+v.text+'\n\n';}if(n.audioFile)md+=`Recording: files/${n.audioFile} (included in a library backup)\n\n`;if(n.tags.length)md+='Tags: '+n.tags.join(', ')+'\n\n';md+='Suggested citation: '+citation(d,n.pageLabel).inText+'\n\n';}}
-  res.attachment('quiet-margin-notes.md').type('text/markdown').send(md);
-});
-app.get('/api/backup',(req,res)=>{
-  const zip=new AdmZip(),documents=rows('documents'),annotations=rows('annotations');
-  zip.addFile('library.json',Buffer.from(JSON.stringify({version:1,createdAt:now(),documents,annotations,pages:db.prepare('SELECT * FROM pages').all(),workspace:state('workspace')},null,2)));
-  for(const f of [...documents.map(d=>d.file),...annotations.map(n=>n.audioFile).filter(Boolean)])zip.addLocalFile(filePath(f),'files');
-  res.attachment('quiet-margin-backup.zip').type('application/zip').send(zip.toBuffer());
-});
-app.post('/api/restore',upload.single('backup'),(req,res)=>{
-  if(!req.file)return res.status(400).json({error:'Choose a Quiet Margin backup ZIP (up to 100 MB).'});
-  const zip=new AdmZip(req.file.buffer), entries=zip.getEntries();
-  if(entries.length>20000||entries.reduce((n,e)=>n+e.header.size,0)>1024*1024*1024)throw new Error('Backup exceeds restore limits');
-  for(const e of entries)if(e.entryName!=='library.json'&&!/^files\/[a-f0-9-]{36}\.(pdf|webm|ogg|mp4|wav|mp3|m4a)$/.test(e.entryName))throw new Error('Unexpected file in backup');
-  const b=JSON.parse(zip.readAsText('library.json'));
-  validateLibraryManifest(b);
-  const validId=id=>typeof id==='string'&&/^[a-f0-9-]{36}$/.test(id);
-  if(b.version!==1||!Array.isArray(b.documents)||!Array.isArray(b.annotations)||!Array.isArray(b.pages))throw new Error('Invalid library manifest');
-  const ids=new Set(b.documents.map(d=>d.id));
-  if(ids.size!==b.documents.length||b.documents.some(d=>!validId(d.id)||!Number.isInteger(d.pageCount)||d.pageCount<1||!Array.isArray(d.tags)||typeof d.title!=='string')||b.annotations.some(n=>!validId(n.id)||!ids.has(n.docId)||!Array.isArray(n.rects)||!Array.isArray(n.tags)||typeof n.quote!=='string'||(n.page!==null&&(!Number.isInteger(n.page)||n.page<1||n.page>b.documents.find(d=>d.id===n.docId).pageCount)))||b.pages.some(p=>!ids.has(p.doc_id)||typeof p.text!=='string'||typeof p.label!=='string'||!Number.isInteger(p.number)))throw new Error('Invalid backup records');
-  const files=[...b.documents.map(d=>d.file),...b.annotations.map(n=>n.audioFile).filter(Boolean)];
-  for(const f of files){filePath(f);if(!zip.getEntry('files/'+f))throw new Error('Backup is missing a stored file');}
-  // Save a recovery copy before restoring a backup.
-  const recovery=path.join(dataDir,'before-restore-'+Date.now());fs.mkdirSync(recovery);db.exec('PRAGMA wal_checkpoint(FULL)');fs.copyFileSync(path.join(dataDir,'library.sqlite'),path.join(recovery,'library.sqlite'));fs.cpSync(path.join(dataDir,'files'),path.join(recovery,'files'),{recursive:true});
-  for(const f of files)fs.writeFileSync(filePath(f),zip.readFile('files/'+f));
-  db.exec('BEGIN');try{db.exec('DELETE FROM annotations; DELETE FROM pages; DELETE FROM documents; DELETE FROM embeddings;');for(const d of b.documents)saveDoc(d);for(const p of b.pages)db.prepare('INSERT INTO pages VALUES(?,?,?,?)').run(p.doc_id,p.number,p.label,p.text);for(const n of b.annotations)saveNote(n);setState('workspace',b.workspace||{tabs:[],positions:{}});db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
-  res.json({ok:true,documents:b.documents.length});
-});
-app.use(express.static(path.join(root,'dist'),{index:false}));
-app.get('/',(req,res)=>res.sendFile(path.join(root,'dist/index.html')));
-app.use((err,req,res,next)=>{res.status(err.status||400).json({error:err instanceof multer.MulterError?'Upload too large or invalid. Maximum PDF/backup size is 100 MB; audio is 25 MB.':str(err.message,1000)||'Request failed',...(err.providerStatus?{providerStatus:err.providerStatus,code:err.code,action:err.action,retryAfter:err.retryAfter}:{})});});
-export const server=app.listen(port,'127.0.0.1',err=>{if(err)return;console.log(`Quiet Margin is ready at http://localhost:${port}`);});
-server.on('error',err=>{console.error(err.code==='EADDRINUSE'?`Port ${port} is already in use. If Quiet Margin is running, open http://localhost:${port}. Otherwise choose another PORT in .env.`:'Could not start the local server. Check the port and data-folder permissions.');process.exitCode=1;});
-process.on('SIGTERM',()=>server.close(()=>{db.close();process.exit(0);}));
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  const c=configuration(),{server}=createApp(c);server.listen(c.port,c.host,()=>console.log('Quiet Margin is available at '+c.origin));
+}

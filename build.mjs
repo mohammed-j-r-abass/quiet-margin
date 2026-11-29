@@ -4,7 +4,7 @@ import analytics from './web-analytics.json' with {type:'json'};
 import {analyticsToken,webDocument} from './build-web.mjs';
 const web=process.argv.includes('--web'),out=web?'dist-web':'dist';
 const token=analyticsToken(web,process.env.CLOUDFLARE_WEB_ANALYTICS_TOKEN??analytics.cloudflareToken);
-const build=spawnSync(process.execPath,['node_modules/vite/bin/vite.js','build','--outDir',out,'--base',web?(process.env.SITE_BASE_PATH||'/'):'/'],{stdio:'inherit',env:{...process.env,VITE_STORAGE:web?'browser':'server',VITE_WEB_ANALYTICS:token?'true':'false'}});
+const build=spawnSync(process.execPath,['node_modules/vite/bin/vite.js','build','--outDir',out,'--base',web?(process.env.SITE_BASE_PATH||'/'):'/'],{stdio:'inherit',env:{...process.env,VITE_STORAGE:'browser',VITE_HOSTED:web?'false':'true',VITE_WEB_ANALYTICS:token?'true':'false'}});
 if(build.status!==0)process.exit(build.status||1);
 for(const dir of ['cmaps','standard_fonts','wasm'])fs.cpSync('node_modules/pdfjs-dist/'+dir,out+'/pdf-assets/'+dir,{recursive:true});
 const notices=['Quiet Margin uses the following open-source libraries. Their licenses apply to those libraries.'];

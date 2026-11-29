@@ -1,5 +1,4 @@
-import {config} from './store.mjs';
-import {normalizeEndpoint,sameProvider} from './provider-config.mjs';
+import {normalizeEndpoint} from './provider-config.mjs';
 
 export class ProviderError extends Error {
   constructor(message,providerStatus,code,action,retryAfter=null){super(message);this.providerStatus=providerStatus;this.code=code;this.action=action;this.retryAfter=retryAfter;}
@@ -30,24 +29,4 @@ export async function request(base,key,route,body,{method='POST',timeout=90000}=
   if(!response.ok)throw providerError(response.status,data,response.headers.get('retry-after'));
   if(!data||typeof data!=='object')throw new ProviderError('The endpoint returned no valid JSON. Use an OpenAI-compatible API endpoint, rather than the provider’s website.',response.status,'invalid_response','endpoint');
   return data;
-}
-export function resolveConnection(input={}){
-  const saved=config(),endpoint=normalizeEndpoint(input.endpoint===undefined?saved.endpoint:input.endpoint);
-  const supplied=typeof input.apiKey==='string'?input.apiKey.trim():'';
-  if(!supplied&&saved.apiKey&&!sameProvider(endpoint,saved.endpoint))throw new Error('Enter an API key for the new endpoint. The saved key is not sent to another provider automatically.');
-  const c={...saved,endpoint,apiKey:supplied||saved.apiKey,chatModel:typeof input.chatModel==='string'?input.chatModel.trim():saved.chatModel};
-  if(!c.apiKey)throw new Error('Enter an API key, or a placeholder key if your local provider does not require authentication.');
-  return c;
-}
-export async function listModels(input){
-  const c=resolveConnection(input),result=await request(c.endpoint,c.apiKey,'/models',undefined,{method:'GET',timeout:30000});
-  if(!Array.isArray(result.data))throw new Error('This provider does not expose a standard model list. Enter the model name manually and use Test model.');
-  const models=[...new Set(result.data.map(m=>m?.id).filter(id=>typeof id==='string'&&id.length<=250))].sort();
-  return {models,endpoint:c.endpoint,message:'These IDs are advertised by your provider. Test model checks chat access and available quota.'};
-}
-export async function testConnection(input){
-  const c=resolveConnection(input);if(!c.chatModel)throw new Error('Enter a chat model name to test.');
-  const r=await request(c.endpoint,c.apiKey,'/chat/completions',{model:c.chatModel,messages:[{role:'user',content:'Connection test only. Reply with the word OK.'}]},{timeout:60000});
-  if(typeof r.choices?.[0]?.message?.content!=='string'||!r.choices[0].message.content.trim())throw new Error('The model did not return chat text. Choose a model that supports Chat Completions.');
-  return {ok:true,endpoint:c.endpoint,model:c.chatModel,message:'Chat model responded successfully. No documents or notes were sent.'};
 }
