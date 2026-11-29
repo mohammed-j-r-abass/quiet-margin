@@ -1,3 +1,4 @@
+import {activeAccount} from '../hosted.mjs';
 const stores = ['documents', 'annotations', 'pages', 'files', 'state'];
 const result = request => new Promise((resolve, reject) => {
   request.onsuccess = () => resolve(request.result);
@@ -76,6 +77,6 @@ export function createLibraryDatabase(factory, name) {
 
 let library;
 export function database() {
-  if (!library) library = createLibraryDatabase(globalThis.indexedDB, 'quiet-margin:' + new URL(import.meta.env.BASE_URL, location.href).pathname);
+  if (!library) library = createLibraryDatabase(globalThis.indexedDB, 'quiet-margin:' + new URL(import.meta.env?.BASE_URL || '/', location.href).pathname + ':' + activeAccount());
   return library;
 }

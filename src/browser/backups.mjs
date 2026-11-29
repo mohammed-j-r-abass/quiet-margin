@@ -1,5 +1,5 @@
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
-import { validateLibraryManifest } from '../../server/backup-validation.mjs';
+import { validateLibraryManifest } from '../../shared/library-validation.mjs';
 
 const MB = 1024 * 1024;
 const storedName = /^[a-f0-9-]{36}\.(pdf|webm|ogg|mp4|wav|mp3|m4a)$/;
@@ -7,14 +7,14 @@ const manifestFrom = snapshot => ({version:1,createdAt:new Date().toISOString(),
   annotations:snapshot.annotations,pages:snapshot.pages,workspace:snapshot.state?.find(s=>s.key==='workspace')?.value || snapshot.workspace || {tabs:[],positions:{},theme:'dark'}});
 
 export async function createBackup(snapshot) {
-  const manifest = manifestFrom(snapshot), names = [...manifest.documents.map(d=>d.file),...manifest.annotations.map(n=>n.audioFile).filter(Boolean)];
+  const manifest = manifestFrom(snapshot), names = [...new Set([...manifest.documents.map(d=>d.file),...manifest.annotations.map(n=>n.audioFile).filter(Boolean)])];
   const entries = {'library.json':strToU8(JSON.stringify(manifest))};
   let total = entries['library.json'].length;
   for (const name of names) {
     const file = snapshot.files.find(f=>f.name===name);
     if (!storedName.test(name) || !file) throw new Error('A stored file is missing. The backup was not created.');
     total += file.blob.size;
-    if (total > 256 * MB) throw new Error('This browser backup exceeds 256 MB. Export smaller libraries using the desktop app.');
+    if (total > 256 * MB) throw new Error('This browser backup exceeds 256 MB. Export smaller libraries before retrying.');
     entries['files/'+name] = new Uint8Array(await file.blob.arrayBuffer());
   }
   const zip=zipSync(entries,{level:0});
@@ -45,7 +45,7 @@ export async function readBackup(blob) {
   if (!entries['library.json']) throw new Error('The backup is missing its library manifest.');
   const manifest = JSON.parse(strFromU8(entries['library.json']));
   validateLibraryManifest(manifest);
-  const names = [...manifest.documents.map(d=>d.file),...manifest.annotations.map(n=>n.audioFile).filter(Boolean)];
+  const names = [...new Set([...manifest.documents.map(d=>d.file),...manifest.annotations.map(n=>n.audioFile).filter(Boolean)])];
   if (new Set(names).size !== names.length || Object.keys(entries).length !== names.length+1) throw new Error('The backup contains mismatched files.');
   const files = [];
   for (const name of names) {

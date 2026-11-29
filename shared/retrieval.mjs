@@ -1,5 +1,5 @@
-import { answerInstructions } from '../../server/prompts.mjs';
-import { providerRequest } from './connection.mjs';
+import { answerInstructions } from './retrieval-prompts.mjs';
+
 
 const terms = text => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
 const parse = response => JSON.parse(response.choices?.[0]?.message?.content?.replace(/^```(?:json)?\s*|\s*```$/g, ''));
@@ -10,7 +10,7 @@ const cosine = (a, b) => {
   return dot / Math.sqrt(aa*bb || 1);
 };
 
-export async function chatLibrary(snapshot, input, connection) {
+export async function chatLibrary(snapshot, input, connection = {}, providerRequest = () => { throw new Error('AI is not configured.'); }) {
   const { query, docIds = [], includeFullText = false } = input;
   if (typeof query !== 'string' || !query.trim() || query.length > 2000) throw new Error('Enter a question up to 2,000 characters.');
   const docs = new Map(snapshot.documents.map(d => [d.id, d]));
@@ -63,7 +63,7 @@ export async function chatLibrary(snapshot, input, connection) {
     }
   }
   const evidence = candidates.filter(s => mode==='semantic'?s.similarity>=.32:s.score>=(mode==='model'?.5:Number.EPSILON)).sort((a,b)=>b.score-a.score).slice(0,12).map(({text,...s})=>s);
-  if (!connection.apiKey || !connection.chatModel) return { evidence,mode,statements:[],message:'Keyword matches are shown locally. For AI, enter your own provider endpoint, model, and key for this tab session.' };
+  if (!connection.apiKey || !connection.chatModel) return { evidence,mode,statements:[],message:'Keyword matches are shown locally. AI search is available after signing in when the service is configured.' };
   if (!evidence.length) return {evidence,mode,statements:[],message:'No relevant saved evidence found. Try another description or broaden your scope.'};
   const response = await request({messages:[{role:'system',content:answerInstructions},{role:'user',content:JSON.stringify({question:query,evidence})}]});
   let parsed;
