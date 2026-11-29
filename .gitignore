@@ -12,7 +12,6 @@ work/
 outputs/
 .env
 .env.*
-!.env.example
 secrets.json
 *.sqlite
 *.sqlite-*
@@ -27,7 +26,6 @@ secrets.json
 
 # Documents, recordings, backups, and local reports.
 *.pdf
-!tests/fixtures/continuous-pages.pdf
 *.webm
 *.ogg
 *.mp3
