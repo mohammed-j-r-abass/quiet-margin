@@ -16,7 +16,7 @@ export function createDrive(auth,{fetchImpl=fetch}={}) {
   async function request(id,route,options={},retry=true) {
     const {allowIncomplete,...fetchOptions}=options;
     const token=await auth.accessToken(id);
-    const response=await fetchImpl('https://www.googleapis.com'+route,{...fetchOptions,headers:{...options.headers,Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(120000)});
+    const response=await fetchImpl('https://www.googleapis.com'+route,{...fetchOptions,headers:{...options.headers,Authorization:'Bearer '+token},redirect:allowIncomplete?'manual':'error',signal:AbortSignal.timeout(120000)});
     if(response.status===401&&retry){await auth.accessToken(id,true);return request(id,route,options,false);}
     if(!response.ok&&!(allowIncomplete&&response.status===308)){const code=response.status;await response.body?.cancel();throw Object.assign(new Error(code===403?'Google Drive denied access or has no free space. Check Drive and reconnect if needed.':code===404?'A Quiet Margin file was removed from Google Drive. Restore it from Drive trash, then retry.':code===429?'Google Drive is busy. Sync will retry.':'Google Drive is unavailable. Your local changes remain saved.'),{status:code===401?401:code===429?429:502});}
     return response;

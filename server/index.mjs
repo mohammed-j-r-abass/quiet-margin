@@ -122,7 +122,7 @@ export function createApp(config,{auth=createAuth(config),drive=createDrive(auth
     if(res.headersSent){res.destroy();return;}
     const status=e.status|| (e.code==='SQLITE_BUSY'?503:e.providerStatus?502:500);
     const message=e.providerStatus?'The AI service is unavailable. Try later or contact the app owner.':e.status?e.message:'The request could not be completed. Your local library is safe.';
-    if(status>=500)console.error('Request failed:',e.name,e.status||e.code||'internal');
+    if(status>=500)console.error('Request failed:',e.name,e.providerStatus,e.status||e.code||'internal');
     json(res,{error:message},status);
   }));
   server.requestTimeout=180000;server.headersTimeout=15000;
